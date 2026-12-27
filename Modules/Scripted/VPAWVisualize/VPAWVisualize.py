@@ -514,6 +514,13 @@ class VPAWVisualizeWidget(
             self.ui.computeIsosurfacesButton.setEnabled(False)
             self.ui.computeIsosurfacesButton.setToolTip("Load a subject to enable this")
             return
+        masked = self.logic.laplace_sol_masked_node
+        if masked is None or masked.GetScene() is None:
+            self.ui.computeIsosurfacesButton.setEnabled(False)
+            self.ui.computeIsosurfacesButton.setToolTip(
+                "Load an image, a Laplace solution and a segmentation to enable this",
+            )
+            return
         if self.logic.isosurface_exists():
             self.ui.computeIsosurfacesButton.setEnabled(False)
             self.ui.computeIsosurfacesButton.setToolTip(
@@ -879,10 +886,12 @@ class VPAWVisualizeLogic(slicer.ScriptedLoadableModule.ScriptedLoadableModuleLog
         for filename in list_of_files:
             self.loadOneNodeToSubjectHierarchy(shNode, self.subject_item_id, filename)
 
-        # further processing that can occur now that all nodes are loaded
-        self.create_input_ijk2ras_as_node()
-        self.fix_image_origins_and_spacings()
-        self.restrict_laplace_sol_to_segmentation()
+        # Pipeline outputs are optional. Masking needs the input image geometry.
+        if self.input_image_node is not None:
+            self.create_input_ijk2ras_as_node()
+            self.fix_image_origins_and_spacings()
+            if self.laplace_sol_node is not None and self.segmentation_node is not None:
+                self.restrict_laplace_sol_to_segmentation()
 
         # Recursively set visibility and expanded properties of each item
         def recurseVisibility(item, visibility, expanded):
@@ -925,23 +934,14 @@ class VPAWVisualizeLogic(slicer.ScriptedLoadableModule.ScriptedLoadableModuleLog
 
     def fix_image_origins_and_spacings(self):
         """
-        Some nodes rely on others for origin and spacing info, because it wasn't
-        properly saved in the files from which we generate those nodes.  This functions
-        goes through and transfers origin and spacing info whereever it is needed.
+        Apply input image geometry to the available pipeline outputs.
         """
-        if self.laplace_sol_node is None:
-            raise RuntimeError("Could not find laplace solution node.")
-        if self.input_image_node is None:
-            raise RuntimeError("Could not find input image node.")
-        if self.input_ijk_to_ras is None:
-            raise RuntimeError("IJK to RAS transform node has not been created.")
-        if self.centerline_node is None:
-            raise RuntimeError("Could not find centerline node.")
+        if self.laplace_sol_node is not None and self.input_image_node is not None:
+            self.laplace_sol_node.SetOrigin(self.input_image_node.GetOrigin())
+            self.laplace_sol_node.SetSpacing(self.input_image_node.GetSpacing())
 
-        self.laplace_sol_node.SetOrigin(self.input_image_node.GetOrigin())
-        self.laplace_sol_node.SetSpacing(self.input_image_node.GetSpacing())
-
-        self.centerline_node.SetAndObserveTransformNodeID(self.input_ijk_to_ras.GetID())
+        if self.centerline_node is not None and self.input_ijk_to_ras is not None:
+            self.centerline_node.SetAndObserveTransformNodeID(self.input_ijk_to_ras.GetID())
 
     def restrict_laplace_sol_to_segmentation(self):
         """
@@ -1079,22 +1079,30 @@ class VPAWVisualizeTest(slicer.ScriptedLoadableModule.ScriptedLoadableModuleTest
         Run as few or as many tests as needed here.
         """
         self.setUp()
-        self.test_VPAWVisualize1()
+        self.test_inputs_without_pipeline_outputs()
 
-    def test_VPAWVisualize1(self):
-        """
-        Ideally we should have several levels of tests.  At the lowest level tests
-        should exercise the functionality of the logic with different inputs (both valid
-        and invalid).  At higher levels our tests should emulate the way the user would
-        interact with our code and confirm that it still works the way we intended.
+    def test_inputs_without_pipeline_outputs(self):
+        """Load an input image and landmarks before the pipeline has run."""
+        from tempfile import TemporaryDirectory
 
-        One of the most important features of the tests is that it should alert other
-        developers when their changes will have an impact on the behavior of our module.
-        For example, if a developer removes a feature that we depend on, our test should
-        break so they know that the feature is needed.
-        """
-        self.delayDisplay("Starting the test")
+        logic = VPAWVisualizeLogic()
+        with TemporaryDirectory() as directory:
+            images = Path(directory) / "images"
+            landmarks = Path(directory) / "landmarks"
+            images.mkdir()
+            landmarks.mkdir()
+            image = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLScalarVolumeNode")
+            slicer.util.updateVolumeFromArray(image, np.zeros((3, 3, 3), dtype=np.int16))
+            points = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsFiducialNode")
+            points.AddControlPoint(1, 1, 1)
+            slicer.util.saveNode(image, str(images / "sample.nrrd"))
+            slicer.util.saveNode(points, str(landmarks / "sample.fcsv"))
 
-        # Get/create input data
+            logic.clearSubject()
+            files = logic.find_and_sort_files_with_prefix(directory, "sample")
+            logic.loadNodesToSubjectHierarchy(files, "sample")
 
-        self.delayDisplay("Test skipped")
+            assert logic.input_image_node is not None
+            assert logic.input_ijk_to_ras is not None
+            assert logic.laplace_sol_masked_node is None
+            assert slicer.mrmlScene.GetNumberOfNodesByClass("vtkMRMLMarkupsFiducialNode") == 1
